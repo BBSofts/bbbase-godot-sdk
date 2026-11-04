@@ -28,6 +28,8 @@ var status: int = 0
 var is_network_error: bool = false
 ## 디버깅용 원본 응답 본문.
 var raw_body: String = ""
+## 응답을 받은 시각(유닉스 ms, 성공 응답만). 서버 시계 추정(BBBaseServerClock)에 쓴다.
+var received_at_ms: float = 0.0
 
 
 static func success(p_data: Variant, p_status: int = 200, p_raw: String = "") -> BBBaseResult:

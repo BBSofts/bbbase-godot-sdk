@@ -37,9 +37,26 @@ func _ready() -> void:
     # 리그(티어 승격/강등): league_points 저장이 곧 점수 반영
     await BBBase.records.save_mine({ "league_points": 250 })
     var st := await BBBase.leagues.get_my_status_mine("LEAGUE_ID")   # st.data.tier / rank / score
+    # 비참가자를 순위에서 빼는 리그(KEEP): 이번 주기 미참가면 st.data.rank == null
+    # 결과 팝업은 st.data.lastResult.period == st.data.currentPeriod 일 때만
 ```
 
 전체 예제는 `addons/bbbase/samples/quickstart.gd` 참고.
+
+### 턴제 매치·대기열 매칭 (1.15.0+)
+
+```gdscript
+var room := await BBBase.matches.create_room("tictactoe")        # 또는 join_room(code) / matchmaking.find_match(def)
+var sub := BBBase.matches.subscribe(room.data.id)                 # 시그널 updated / finished / failed / ended
+sub.updated.connect(func(u: Dictionary) -> void: draw(u.view, u.myTurn))
+var mv := await BBBase.matches.move(room.data.id, "place", {"cell": 4}, last_seq)   # 재전송 안전(client_move_id 자동)
+var left := BBBase.clock.remaining_ms(sub.last.get("deadlineAt"))  # 서버 시각 기준 카운트다운(-1 = 없음)
+```
+
+- `matches`: `create_room` · `join_room` · `mine` · `get_match` · `wait_events`(long-poll) · `move` · `leave` · `subscribe`
+- `matchmaking`: `enqueue` · `cancel` · `status` · `wait_match` · `find_match`, 시그널 `status_changed`
+- 취소: `BBBaseCancelToken` → `token.cancel()`(진행 중 long-poll 이 바로 끝남, `ABORTED`)
+- 예제 씬: `addons/bbbase/samples/tic_tac_toe.tscn` (틱택토 1:1 — 방 코드·빠른 매칭)
 
 ## 반환 규약 — `BBBaseResult`
 

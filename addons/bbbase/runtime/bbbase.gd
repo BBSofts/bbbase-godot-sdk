@@ -1,6 +1,7 @@
 extends Node
 ## BBBase SDK 진입점(autoload 싱글톤). 앱 시작 시 [method init] 를 한 번 호출한 뒤
-## [code]BBBase.auth[/code] / [code]BBBase.records[/code] / [code]BBBase.leaderboards[/code] 로 호출한다.
+## [code]BBBase.auth[/code] / [code]BBBase.records[/code] / [code]BBBase.leaderboards[/code] /
+## [code]BBBase.matches[/code] / [code]BBBase.matchmaking[/code] 로 호출한다.
 ##
 ## 예)
 ## [codeblock]
@@ -11,7 +12,9 @@ extends Node
 ## var top := await BBBase.leaderboards.get_top_entries("LEADERBOARD_ID", 10)
 ## [/codeblock]
 
-## 액세스·리프레시 토큰이 모두 만료돼 SDK 가 세션을 자동 정리했을 때 방출.
+## 서버가 리프레시 토큰을 401 로 거절해(만료·폐기·재사용 감지 REFRESH_TOKEN_REUSED) SDK 가
+## 세션을 자동 정리했을 때 방출. 429·5xx·네트워크 오류로 refresh 가 실패하면 방출하지 않고
+## 세션도 유지한다(1.14.0+) — 그 오류는 원래 호출의 결과(BBBaseResult)로 돌아온다.
 ## 게임은 이 시그널만 구독해 provider 별 재로그인 UI 를 띄우면 된다("guest"/"google"/...).
 ## provider 가 ""(빈 문자열)이면 로그인 수단 불명이므로 특정 방식으로 자동 로그인하지 말고
 ## 사용자에게 로그인 수단 선택 UI 를 보여줄 것(잘못된 계정으로의 조용한 전환 방지).
@@ -39,6 +42,12 @@ var mails: BBBaseMails
 var logs: BBBaseLogs
 var config: BBBaseConfig
 var counters: BBBaseCounters
+## 턴제 매치(방 코드·long-poll·행동·나가기·구독).
+var matches: BBBaseMatches
+## 대기열 매칭(enqueue/cancel/status/wait_match/find_match).
+var matchmaking: BBBaseMatchmaking
+## 서버 시계 추정 — 턴 카운트다운은 clock.remaining_ms(deadlineAt) 로 그린다(매치 응답이 맞춘다).
+var clock := BBBaseServerClock.new()
 
 var _client: BBBaseClient
 var _session: BBBaseSession
@@ -92,6 +101,8 @@ func init_with(s: BBBaseSettings) -> void:
 	logs = BBBaseLogs.new(_client)
 	config = BBBaseConfig.new(_client)
 	counters = BBBaseCounters.new(_client, _session)
+	matches = BBBaseMatches.new(_client, _session, clock)
+	matchmaking = BBBaseMatchmaking.new(_client, _session, clock, matches)
 
 	if s.verbose_logging:
 		print("[BBBase] initialized. env=%s, project=%s, restoredSession=%s" % [s.active_environment_name(), s.active_project_id(), _session.is_logged_in()])

@@ -5,10 +5,15 @@ class_name BBBaseLeagues
 ## 저장하면 자동 반영되고, league_tier/league_cohort 는 서버가 관리한다(클라가 쓰지 않음).
 ##
 ## 반환은 BBBaseResult. get_my_status* 의 data 는 { tier, cohort?, rank, score, total,
-## percentile, lastResult } Dictionary, get_my_ranks* 의 data 는 순위 줄 배열(Array[Dictionary]).
+## percentile, currentPeriod, lastResult } Dictionary, get_my_ranks* 의 data 는 순위 줄 배열(Array[Dictionary]).
 ## lastResult 는 지난 사이클 결과 { period, tierFrom, tierTo, change, rank, groupSize,
 ## prevRank, seen }(없으면 null, 서버 JSON 그대로 camelCase) — change=="promote" && !seen 이면
 ## 승급 연출, 본 뒤 ack_result_mine().
+##
+## 비참가자를 순위에서 빼는 리그(inactivePolicy KEEP)에서는 이번 주기에 점수를 아직 안 올린 유저도
+## data 를 받는다 — rank·score·percentile 이 null 이고(total 은 내 그룹 참가자 수) 티어·lastResult 만 의미가 있다.
+## 그런 유저는 정산 결과를 새로 받지 않아 이전 lastResult 가 남으므로, 결과 팝업은
+## lastResult.period == currentPeriod 일 때만 띄운다.
 
 var _client: BBBaseClient
 var _session: BBBaseSession
@@ -48,8 +53,8 @@ func ack_result_mine(league_id: String) -> BBBaseResult:
 
 # ── 범용 ──
 
-## 특정 엔티티의 리그 현황 { tier, cohort?, rank, score, total, percentile }.
-## 점수가 아직 없으면 ok=true, data=null.
+## 특정 엔티티의 리그 현황 { tier, cohort?, rank, score, total, percentile, currentPeriod, lastResult }.
+## 점수가 아직 없으면 ok=true, data=null. KEEP 리그의 이번 주기 비참가자는 data 가 오고 rank=null.
 func get_my_status(league_id: String, entity_id: String) -> BBBaseResult:
 	var path := "/leagues/%s/me/%s" % [league_id.uri_encode(), entity_id.uri_encode()]
 	var res := await _client.send_project("GET", path)

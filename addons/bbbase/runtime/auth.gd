@@ -53,7 +53,14 @@ func _login(provider: String, path: String, body: Dictionary) -> BBBaseResult:
 	return res
 
 
-## 리프레시 토큰으로 액세스 토큰 회전. 보통 401 이후 호출.
+## 지금 세션의 리프레시 토큰(없으면 ""). 자동 refresh 가 경합을 판별할 때 쓴다.
+func current_refresh_token() -> String:
+	return _session.refresh_token
+
+
+## 리프레시 토큰으로 액세스 토큰 회전. 보통 401 이후 SDK 가 자동 호출하므로 직접 부를 일은 드물다.
+## 실패해도 세션을 지우지 않는다 — 세션 정리는 자동 refresh 가 401 을 받았을 때만 한다.
+## 서버는 같은 리프레시 토큰으로 동시에 회전하면 하나만 통과시킨다(나머지는 401).
 func refresh() -> BBBaseResult:
 	if _session.refresh_token == "":
 		return BBBaseResult.failure(BBBaseErrorCodes.NOT_LOGGED_IN, "리프레시 토큰이 없습니다.", 0)
