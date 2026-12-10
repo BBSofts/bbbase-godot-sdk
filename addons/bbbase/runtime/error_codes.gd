@@ -31,11 +31,19 @@ const INVALID_API_KEY := "INVALID_API_KEY"
 ## 이미 회전된 리프레시 토큰이 다시 쓰였다(401, 토큰 복제 의심). 서버가 그 세션 계열을 모두 끊었으므로
 ## SDK 가 세션을 정리하고 session_expired 를 방출한다 — 재로그인하면 된다.
 const REFRESH_TOKEN_REUSED := "REFRESH_TOKEN_REUSED"
+## 이 계정은 삭제됐다(401). SDK 는 refresh 하지 않고 세션을 정리한 뒤 session_expired 를 방출한다(1.16.0+) —
+## 같은 기기 ID 로 다시 로그인하면 새 계정이다.
+const GAME_USER_DELETED := "GAME_USER_DELETED"
 const FORBIDDEN := "FORBIDDEN"
 ## 운영자가 제재한 계정. 재시도/재로그인해도 계속 실패한다 —
 ## error_details 의 expires_at(null=영구)·reason 으로 정지 안내를 띄울 것.
 const USER_BANNED := "USER_BANNED"
 const AUTH_PROVIDER_NOT_CONFIGURED := "AUTH_PROVIDER_NOT_CONFIGURED"
+## 게스트 비밀값 강제 프로젝트에서 비밀값 없이 로그인(401). 이 기기가 값을 잃은 것이니
+## 새 device_id 로 새 게스트를 만들거나 연동해 둔 계정으로 로그인하게 안내한다.
+const GUEST_SECRET_REQUIRED := "GUEST_SECRET_REQUIRED"
+## 저장해 둔 게스트 비밀값이 서버에 묶인 것과 다르다(401). 안내는 위와 같다.
+const GUEST_SECRET_INVALID := "GUEST_SECRET_INVALID"
 ## 프로젝트가 이 로그인 수단을 막아 두었다(403).
 const LOGIN_PROVIDER_NOT_ALLOWED := "LOGIN_PROVIDER_NOT_ALLOWED"
 ## 외부 발급자 토큰을 검증하지 못했다(401).
@@ -48,6 +56,10 @@ const PLAN_LIMIT_EXCEEDED := "PLAN_LIMIT_EXCEEDED"
 # ── 레코드 쓰기 정책·제약 ──
 ## 서버 전용(writePolicy=SERVER) 컬럼에 클라가 썼다(403). error_details.columns 에 컬럼 목록.
 const SERVER_ONLY_COLUMN := "SERVER_ONLY_COLUMN"
+## 접근 정책이 SERVER 인 entity_type 에 클라가 썼다(403).
+const ENTITY_SERVER_ONLY := "ENTITY_SERVER_ONLY"
+## 접근 정책이 OWNER 인 entity_type 의 남의(또는 주인 없는) 레코드를 고치려 했다(403).
+const ENTITY_OWNER_ONLY := "ENTITY_OWNER_ONLY"
 ## NUMBER 컬럼 제약(min/max, INCREMENT 의 maxDelta) 밖의 값(400).
 const VALUE_OUT_OF_RANGE := "VALUE_OUT_OF_RANGE"
 const TYPE_MISMATCH := "TYPE_MISMATCH"

@@ -29,7 +29,8 @@ func save_mine(data: Dictionary) -> BBBaseResult:
 
 
 ## 거래 ID 로 한 번만 반영하는 내 레코드 저장. 같은 operation_id + 같은 data 재시도는
-## 첫 결과만 돌려준다(INCREMENT 재화 중복 지급 방지). operation_id 는 전송 전에 영구 저장해
+## 첫 결과만 돌려준다(INCREMENT 재화 중복 지급 방지). 결과가 16KB 를 넘으면 현재 레코드를 돌려주며
+## 응답에 "replayedFromCurrent": true 가 붙는다(그사이 삭제됐으면 ENTITY_RECORD_NOT_FOUND + details.operationApplied). operation_id 는 전송 전에 영구 저장해
 ## 재시작 뒤에도 같은 값으로 재시도할 것. 같은 ID 에 다른 data 면 OPERATION_ID_CONFLICT(409).
 func save_mine_once(data: Dictionary, operation_id: String) -> BBBaseResult:
 	var uid := _require_user_id()

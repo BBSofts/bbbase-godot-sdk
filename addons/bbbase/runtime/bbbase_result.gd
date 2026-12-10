@@ -57,6 +57,15 @@ static func network(p_message: String) -> BBBaseResult:
 	return failure(BBBaseErrorCodes.NETWORK_ERROR, p_message, 0, true, "")
 
 
+## 429 RATE_LIMIT_EXCEEDED 에서 다시 해도 되는 때까지 남은 초(error_details.retryAfterSec, 없으면 Retry-After 헤더).
+## 알 수 없으면 -1. SDK 는 이 값으로 자동 재시도하지 않는다 — 안내·대기는 호출자가 정한다(1.16.0+).
+func retry_after_sec() -> int:
+	var v: Variant = error_details.get("retryAfterSec")
+	if v is int or v is float:
+		return int(v)
+	return -1
+
+
 ## load_*/delete_* 가 404/NOT_FOUND 를 "없음"(ok=true, data=null)으로 다룰지 판단.
 func is_not_found() -> bool:
 	return status == 404 \

@@ -14,6 +14,8 @@ signal request_failed(result: BBBaseResult)
 ##
 ## 429·5xx·네트워크 오류로 refresh 가 실패하면 세션을 지우지 않는다(1.14.0+) — 몇 번 재시도한 뒤
 ## 원 요청의 결과로 그 오류를 돌려준다. 다음 요청에서 다시 refresh 를 시도한다.
+##
+## 인증 요청이 401 GAME_USER_DELETED(계정 삭제됨)를 받으면 refresh 하지 않고 세션을 정리한 뒤 방출한다(1.16.0+).
 signal session_expired(provider: String)
 
 ## 운영자가 이 계정을 제재해 서버가 403 USER_BANNED 로 거절했을 때 1회 방출.
@@ -49,6 +51,10 @@ var _auth = null
 var _refreshing := false
 signal _refresh_done(result: BBBaseResult)
 
+## 삭제 요청(BBBaseAuth.delete_account)이 진행 중인 user_id → {"pending", "succeeded", "silenced", "provider"}.
+## 그 계정의 GAME_USER_DELETED 정리는 session_expired 없이 하고(silenced), 삭제가 실패로 끝나면 그때 한 번 방출한다.
+var _deleting := {}
+
 ## refresh 가 일시적 오류(429/5xx/네트워크)로 실패했을 때 재시도하는 최대 횟수(첫 시도 제외)와
 ## 재시도 전 대기(초). 오래 붙잡지 않도록 짧게 — 그래도 실패하면 오류를 돌려주고 세션은 유지한다.
 const REFRESH_MAX_RETRIES := 2
@@ -57,6 +63,11 @@ const REFRESH_RETRY_DELAYS := [1.0, 2.0]
 
 func setup(settings: BBBaseSettings) -> void:
 	_settings = settings
+
+
+## 지금 환경의 projectId.
+func project_id() -> String:
+	return _settings.active_project_id()
 
 
 ## init 시점에 BBBaseAuth 를 주입한다(401 자동 refresh+재시도용).
@@ -105,29 +116,136 @@ func wait_seconds(sec: float, cancel: BBBaseCancelToken = null) -> void:
 func send(method: String, path: String, body: Variant = null, with_user_token := false,
 		timeout_sec := -1.0, cancel: BBBaseCancelToken = null) -> BBBaseResult:
 	var used_token := access_token
+	# 삭제 계정 정리는 요청 시점의 user_id 로 판단한다 — 같은 계정의 refresh 로 토큰만 바뀌어도 정리해야 한다
+	var used_user := _current_user_id()
 	var res := await _send_once(method, path, body, with_user_token, timeout_sec, cancel)
+	if with_user_token and _is_user_deleted(res):
+		_end_deleted_session(used_user)
+		return res
 
 	# 자동 refresh 대상: 인증 요청이었고, 붙일 토큰이 있었으며, 401 로 거절됐고,
 	# refresh 를 위임할 auth 가 연결돼 있을 때. (refresh 자체 호출은 with_user_token=false
 	# 라 이 분기를 타지 않아 재귀하지 않는다.) API 키 오류(INVALID_API_KEY)의 401 은
-	# 토큰 문제가 아니므로 refresh 하지 않는다.
+	# 토큰 문제가 아니므로 refresh 하지 않는다. 게스트 비밀값 오류(GUEST_SECRET_REQUIRED·
+	# GUEST_SECRET_INVALID)도 토큰 만료가 아니므로 refresh·세션 정리 없이 그대로 돌려준다.
+	# 삭제된 계정(GAME_USER_DELETED)은 위에서 끝났다.
 	if not (with_user_token and _auth != null and access_token != "" \
 			and not res.ok and res.status == 401 \
-			and res.error_code != BBBaseErrorCodes.INVALID_API_KEY):
+			and res.error_code != BBBaseErrorCodes.INVALID_API_KEY \
+			and not _is_guest_secret_error(res)):
 		return res
 
 	# 이 요청이 401 을 받는 사이 다른 요청의 refresh 가 이미 끝나 토큰이 바뀌었으면
 	# 또 회전하지 말고 새 토큰으로 바로 재시도한다(불필요한 회전·경합 방지).
+	# 단 그 사이 다른 계정으로 바뀌었으면 원 요청(이전 계정의 의도)을 새 계정 이름으로 보내지 않고 원래 401 을 돌려준다.
 	if access_token != used_token:
-		return await _send_once(method, path, body, true, timeout_sec, cancel)
+		if _current_user_id() != used_user:
+			return res
+		return await _retry_after_refresh(method, path, body, timeout_sec, cancel)
 
 	var refreshed := await _refresh_once()
 	if refreshed.ok:
+		# refresh 를 기다리는 사이 로그아웃했거나 다른 계정으로 바뀌었으면 재전송하지 않는다
+		if access_token == "" or _current_user_id() != used_user:
+			return res
 		# 새 토큰으로 원 요청 1회 재시도
-		return await _send_once(method, path, body, true, timeout_sec, cancel)
+		return await _retry_after_refresh(method, path, body, timeout_sec, cancel)
 	# refresh 실패. 401(세션 끝)이면 이미 _refresh_once 안에서 정리·신호됐고,
 	# 일시적 오류면 세션은 그대로다 — 어느 쪽이든 refresh 의 실패를 그대로 돌려준다.
 	return refreshed
+
+
+## 로그아웃 때문에 버린 refresh 응답의 토큰을 서버에서도 폐기한다(SDK 내부용, 1.17.2+). 서버의 logout 은 이미 회전된
+## 옛 토큰에는 아무것도 하지 않아, 그대로 두면 계열이 새 토큰으로 살아남는다. 부르는 쪽은 기다리지 않는다. 한 번만 보내고,
+## 실패해도 세션·시그널(session_expired·banned·request_failed)을 건드리지 않는다.
+func revoke_discarded_token(refresh_token: String) -> void:
+	var path := "/projects/%s/auth/logout" % _settings.active_project_id()
+	var res := await _send_once("POST", path, {"refreshToken": refresh_token}, false, -1.0, null, true)
+	if not res.ok:
+		_log("버린 리프레시 토큰의 서버 폐기 실패(%s)" % res.error_code)
+
+
+## refresh 뒤 새 토큰으로 원 요청을 1회 다시 보낸다. 그 응답이 GAME_USER_DELETED 여도 같은 정리를 한다.
+func _retry_after_refresh(method: String, path: String, body: Variant, timeout_sec: float,
+		cancel: BBBaseCancelToken) -> BBBaseResult:
+	var used_user := _current_user_id()
+	var res := await _send_once(method, path, body, true, timeout_sec, cancel)
+	if _is_user_deleted(res):
+		_end_deleted_session(used_user)
+	return res
+
+
+## 게스트 비밀값이 없거나 틀렸다는 401 — 토큰 만료가 아니므로 refresh 대상이 아니다.
+static func _is_guest_secret_error(res: BBBaseResult) -> bool:
+	return not res.ok and res.status == 401 and (
+			res.error_code == BBBaseErrorCodes.GUEST_SECRET_REQUIRED
+			or res.error_code == BBBaseErrorCodes.GUEST_SECRET_INVALID)
+
+
+## 계정이 삭제됐다는 401 — refresh 대상이 아니다(1.16.0+).
+static func _is_user_deleted(res: BBBaseResult) -> bool:
+	return not res.ok and res.status == 401 and res.error_code == BBBaseErrorCodes.GAME_USER_DELETED
+
+
+## 401 GAME_USER_DELETED: refresh 하지 않고 세션을 정리한 뒤 session_expired 를 방출한다.
+## 요청을 보낼 때의 user_id 와 지금 세션의 user_id 를 비교한다 — 같은 계정의 refresh 로 토큰만 바뀌었으면 정리하고,
+## 그 사이 다른 계정으로 로그인했으면 새 세션은 건드리지 않는다. 이미 비었으면 넘어간다(이벤트는 한 번).
+## 그 계정의 delete_account 가 진행 중이면 방출 없이 세션만 지운다(결과는 finish_deletion 이 정한다).
+func _end_deleted_session(used_user: String) -> void:
+	if _auth == null or access_token == "" or used_user == "" or _current_user_id() != used_user:
+		return
+	_log("GAME_USER_DELETED → 세션 정리(refresh 안 함)")
+	var prov: String = _auth.handle_session_expired()
+	if _deleting.has(used_user):
+		var del: Dictionary = _deleting[used_user]
+		if not del["silenced"]:
+			del["silenced"] = true
+			del["provider"] = prov
+		return
+	session_expired.emit(prov)
+
+
+## 지금 세션의 user_id(없으면 "").
+func _current_user_id() -> String:
+	if _auth == null:
+		return ""
+	return _auth.get_user_id()
+
+
+## delete_account 가 요청을 보내기 직전에 부른다(SDK 내부용). finish_deletion 과 짝을 맞춘다.
+func begin_deletion(user_id: String) -> void:
+	if user_id == "":
+		return
+	if _deleting.has(user_id):
+		_deleting[user_id]["pending"] += 1
+	else:
+		_deleting[user_id] = {"pending": 1, "succeeded": false, "silenced": false, "provider": ""}
+
+
+## 삭제 요청이 끝났을 때(SDK 내부용). 같은 계정의 삭제가 여럿 겹쳤으면(탈퇴 버튼 두 번 등) 마지막 요청이 끝날 때만
+## 판정한다: 한 번이라도 성공했으면 방출하지 않고, 모두 실패했는데 그 사이 이 계정의 GAME_USER_DELETED 를 조용히
+## 정리했으면(삭제 호출 자체가 받은 경우 포함) 여기서 session_expired 를 한 번 방출한다 — 계정이 지워졌다는 신호를
+## 잃지 않게. 그 사이 다른 계정으로 로그인했으면 그 세션을 건드리지 않고 방출도 하지 않는다.
+## 기록 정리를 먼저 끝내고 방출은 맨 마지막에 한다.
+func finish_deletion(user_id: String, succeeded: bool) -> void:
+	if not _deleting.has(user_id):
+		return
+	var del: Dictionary = _deleting[user_id]
+	if succeeded:
+		del["succeeded"] = true
+	del["pending"] -= 1
+	if del["pending"] > 0:
+		return
+	_deleting.erase(user_id)
+	if del["succeeded"] or not del["silenced"]:
+		return
+	var cur := _current_user_id()
+	if cur != "" and cur != user_id:
+		return
+	var prov: String = del["provider"]
+	if cur != "":
+		prov = _auth.handle_session_expired()
+	session_expired.emit(prov)
 
 
 ## refresh 를 single-flight 로 1회만 실행하고 결과를 반환한다.
@@ -157,6 +275,10 @@ func _refresh_once() -> BBBaseResult:
 			# 서버는 같은 토큰의 동시 회전을 하나만 통과시키므로, 진 쪽의 401 로 세션을 지우면 안 된다.
 			_log("refresh 401 이지만 세션 토큰이 이미 바뀜 → 새 토큰으로 계속")
 			refreshed = BBBaseResult.success(null)
+		elif sent_refresh_token != "" and current == "":
+			# 기다리는 사이 로그아웃했다 — 이미 끝난 세션이므로 정리·방출 없이 실패만 돌려준다
+			# (early return 금지: 아래 _refreshing 해제와 대기자에게 결과 전달이 반드시 실행돼야 한다)
+			_log("refresh 거절(%s) 이지만 그 사이 로그아웃함 → 정리·방출 없음" % refreshed.error_code)
 		else:
 			# 서버가 리프레시 토큰을 거절(만료/폐기/재사용 감지) → 세션 정리 + 재로그인 신호
 			_log("refresh 거절(%s) → 세션 만료 처리" % refreshed.error_code)
@@ -188,7 +310,7 @@ static func is_transient_failure(res: BBBaseResult) -> bool:
 
 ## 실제 1회 요청. refresh/재시도 래핑은 send 가 담당한다.
 func _send_once(method: String, path: String, body: Variant = null, with_user_token := false,
-		timeout_sec := -1.0, cancel: BBBaseCancelToken = null) -> BBBaseResult:
+		timeout_sec := -1.0, cancel: BBBaseCancelToken = null, quiet := false) -> BBBaseResult:
 	if cancel != null and cancel.is_cancelled():
 		return _aborted()
 	var http := HTTPRequest.new()
@@ -214,7 +336,7 @@ func _send_once(method: String, path: String, body: Variant = null, with_user_to
 	var start_err := http.request(url, headers, _method_enum(method), body_str)
 	if start_err != OK:
 		http.queue_free()
-		return _fail(BBBaseResult.network("요청을 시작할 수 없습니다 (%d)" % start_err))
+		return _fail(BBBaseResult.network("요청을 시작할 수 없습니다 (%d)" % start_err), quiet)
 
 	# request_completed(result, response_code, headers, body)
 	var response: Array
@@ -245,7 +367,7 @@ func _send_once(method: String, path: String, body: Variant = null, with_user_to
 
 	# ── 연결 자체가 실패(네트워크/타임아웃) ──
 	if result_code != HTTPRequest.RESULT_SUCCESS:
-		return _fail(BBBaseResult.network("연결 실패 (result=%d)" % result_code))
+		return _fail(BBBaseResult.network("연결 실패 (result=%d)" % result_code), quiet)
 
 	# 비-JSON 이면 null. 빈 본문(204 등)은 파싱하지 않는다(엔진이 오류 로그를 남긴다)
 	var parsed: Variant = JSON.parse_string(raw) if not raw.is_empty() else null
@@ -262,7 +384,13 @@ func _send_once(method: String, path: String, body: Variant = null, with_user_to
 			msg = e.get("message", msg)
 			if e.get("details") is Dictionary:
 				details = e["details"]
-		return _fail(BBBaseResult.failure(code, msg, status_code, false, raw, details))
+		# 429: details.retryAfterSec 가 없으면 Retry-After 헤더(초)로 채운다(BBBaseResult.retry_after_sec).
+		if status_code == 429 and not details.has("retryAfterSec"):
+			var ra: int = _retry_after_header(response[2])
+			if ra >= 0:
+				details = details.duplicate()
+				details["retryAfterSec"] = ra
+		return _fail(BBBaseResult.failure(code, msg, status_code, false, raw, details), quiet)
 
 	# ── 성공 ──
 	var ok_res: BBBaseResult
@@ -275,11 +403,24 @@ func _send_once(method: String, path: String, body: Variant = null, with_user_to
 	return ok_res
 
 
+## 응답 헤더의 Retry-After(초). 없거나 날짜 형식이면 -1.
+static func _retry_after_header(headers: PackedStringArray) -> int:
+	for h in headers:
+		var i: int = h.find(":")
+		if i > 0 and h.substr(0, i).strip_edges().to_lower() == "retry-after":
+			var v: String = h.substr(i + 1).strip_edges()
+			return int(v) if v.is_valid_int() else -1
+	return -1
+
+
 func _aborted() -> BBBaseResult:
 	return BBBaseResult.failure(BBBaseErrorCodes.ABORTED, "요청이 취소됐습니다", 0)
 
 
-func _fail(res: BBBaseResult) -> BBBaseResult:
+## quiet 면 banned·request_failed 를 내지 않는다(게임이 부르지 않은 뒷정리 요청).
+func _fail(res: BBBaseResult, quiet := false) -> BBBaseResult:
+	if quiet:
+		return res
 	if res.error_code == BBBaseErrorCodes.USER_BANNED and not _banned_emitted:
 		_banned_emitted = true
 		var exp: String = ""
